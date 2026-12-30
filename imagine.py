@@ -7,6 +7,7 @@ from pathlib import Path
 import aiohttp
 import discord
 from discord import app_commands
+from discord.ext import commands
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -46,7 +47,37 @@ ASPECT_RATIOS = {
     "21:9 (Ultrawide)": (1536, 640),
 }
 
+# Capped dimensions (<= 512px max side, multiples of 64) for flux-2-dev to save Neurons
+DEV_ASPECT_RATIOS = {
+    "1:1 (Square)": (512, 512),
+    "16:9 (Widescreen)": (512, 320),
+    "9:16 (Portrait / Phone)": (320, 512),
+    "4:3 (Standard)": (512, 384),
+    "3:4 (Vertical)": (384, 512),
+    "21:9 (Ultrawide)": (512, 256),
+}
+
 TEST_GUILD_ID = 951522682124525608
+
+# Explicit CooldownMapping so failed validation checks don't burn the user's 20s cooldown
+IMAGINE_COOLDOWN = commands.CooldownMapping.from_cooldown(
+    1, 20.0, lambda interaction: interaction.user.id
+)
+
+
+def reset_imagine_cooldown(interaction: discord.Interaction) -> None:
+    bucket = IMAGINE_COOLDOWN.get_bucket(interaction)
+    if bucket is not None:
+        bucket.reset()
+
+
+async def check_imagine_cooldown(interaction: discord.Interaction) -> bool:
+    bucket = IMAGINE_COOLDOWN.get_bucket(interaction)
+    if bucket is not None:
+        retry_after = bucket.update_rate_limit()
+        if retry_after:
+            raise app_commands.CommandOnCooldown(bucket, retry_after)
+    return True
 
 
 class FreeFluxBot(discord.Client):
@@ -59,7 +90,6 @@ class FreeFluxBot(discord.Client):
         self.tree.copy_global_to(guild=guild)
         synced = await self.tree.sync(guild=guild)
         print(f"[Sync] Synced {len(synced)} commands to guild {TEST_GUILD_ID}: {[c.name for c in synced]}")
-
 
 
 bot = FreeFluxBot()
@@ -261,19 +291,19 @@ async def dev_status(interaction: discord.Interaction):
 @bot.tree.command(name="imagine", description="Generate or edit an image with FLUX.2")
 @app_commands.describe(
     prompt="Describe the image you want to create or how to edit the reference image",
-    aspect_ratio="Output dimensions (default: 1:1 Square)",
+    aspect_ratio="Output dimensions (default: 1:1 Square; capped at 512px for flux-2-dev)",
     guidance="How strictly FLUX follows the prompt (e.g., 1.0 to 10.0)",
     seed="Optional integer seed for reproducible outputs",
     reference_image="Optional image to edit or use as visual reference",
     auto_rewrite="Automatically rewrite prompt only if Cloudflare blocks it (default: True)",
-    use_dev="Use FLUX.2 [dev] (eligible roles only, 1x per UTC day)",
+    use_dev="Use FLUX.2 [dev] capped at 512x512 (eligible roles only, 1x per UTC day)",
 )
 @app_commands.choices(
     aspect_ratio=[
         app_commands.Choice(name=label, value=label) for label in ASPECT_RATIOS
     ]
 )
-@app_commands.checks.cooldown(1, 20.0)
+@app_commands.check(check_imagine_cooldown)
 async def imagine(
     interaction: discord.Interaction,
     prompt: str,
@@ -289,14 +319,14 @@ async def imagine(
     # 1. Validate role-based flux-2-dev access if requested
     if use_dev:
         if not has_dev_role(interaction):
-            imagine.reset_cooldown(interaction)
+            reset_imagine_cooldown(interaction)
             await interaction.response.send_message(
                 "You need an eligible role to use `flux-2-dev`. Run `/imagine` with `use_dev: False` instead!",
                 ephemeral=True,
             )
             return
         if has_used_flux_dev_today(interaction.user.id):
-            imagine.reset_cooldown(interaction)
+            reset_imagine_cooldown(interaction)
             reset_ts = next_utc_reset_timestamp()
             await interaction.response.send_message(
                 f"You've already used your **1 daily `flux-2-dev`** generation today (resets <t:{reset_ts}:R>). "
@@ -308,7 +338,7 @@ async def imagine(
     # 2. Fast local check
     blocked = check_hard_blocked(prompt)
     if blocked:
-        imagine.reset_cooldown(interaction)
+        reset_imagine_cooldown(interaction)
         print(f"[Filter] Blocked local keyword: {blocked!r}")
         await interaction.response.send_message(
             f"Your prompt contains a restricted word (`{blocked}`). Please try something else!",
@@ -322,7 +352,7 @@ async def imagine(
     ref_content_type = "image/png"
     if reference_image is not None:
         if not (reference_image.content_type or "").startswith("image/"):
-            imagine.reset_cooldown(interaction)
+            reset_imagine_cooldown(interaction)
             await interaction.response.send_message(
                 "Please attach a valid image file (PNG, JPG, or WEBP).", ephemeral=True
             )
@@ -332,8 +362,12 @@ async def imagine(
         ref_content_type = reference_image.content_type
 
     ratio_label = aspect_ratio.value if aspect_ratio else "1:1 (Square)"
-    width, height = ASPECT_RATIOS[ratio_label]
-    selected_model = CF_DEV_IMAGE_MODEL if use_dev else CF_DEFAULT_IMAGE_MODEL
+    if use_dev:
+        width, height = DEV_ASPECT_RATIOS[ratio_label]
+        selected_model = CF_DEV_IMAGE_MODEL
+    else:
+        width, height = ASPECT_RATIOS[ratio_label]
+        selected_model = CF_DEFAULT_IMAGE_MODEL
 
     await interaction.response.defer(thinking=True)
 
@@ -378,7 +412,7 @@ async def imagine(
 
         # Build clean caption showing active settings
         model_short = selected_model.split("/")[-1]
-        meta = [model_short, ratio_label.split()[0]]
+        meta = [model_short, f"{ratio_label.split()[0]} ({width}x{height})"]
         if guidance is not None:
             meta.append(f"guidance: {guidance}")
         if seed is not None:
