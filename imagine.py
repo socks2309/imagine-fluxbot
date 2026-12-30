@@ -1,6 +1,9 @@
 import base64
+from datetime import datetime, timedelta, timezone
 import io
+import json
 import os
+from pathlib import Path
 import aiohttp
 import discord
 from discord import app_commands
@@ -13,13 +16,21 @@ CF_ACCOUNT_ID = os.getenv("CF_ACCOUNT_ID")
 CF_API_TOKEN = os.getenv("CF_API_TOKEN")
 
 # Models
-CF_IMAGE_MODEL = "@cf/black-forest-labs/flux-2-klein-4b"
+CF_DEFAULT_IMAGE_MODEL = "@cf/black-forest-labs/flux-2-klein-4b"
+CF_DEV_IMAGE_MODEL = "@cf/black-forest-labs/flux-2-dev"
 CF_TEXT_MODEL = "@cf/meta/llama-3.3-70b-instruct-fp8-fast"
 
 CF_HOST = "api." + "cloudflare.com"
 CF_BASE_URL = f"https://{CF_HOST}/client/v4/accounts/{CF_ACCOUNT_ID}/ai/run"
-CF_IMAGE_URL = f"{CF_BASE_URL}/{CF_IMAGE_MODEL}"
 CF_TEXT_URL = f"{CF_BASE_URL}/{CF_TEXT_MODEL}"
+
+# Integer Discord Role ID(s) allowed 1x/day flux-2-dev access
+FLUX_DEV_ALLOWED_ROLES: set[int] = {
+    1587668966157979688
+}
+
+# Persists daily usage across bot restarts (resets at 00:00 UTC with Cloudflare Neurons)
+USAGE_FILE = Path("flux_dev_daily_usage.json")
 
 # Optional instant blocklist for NSFW/harmful terms you want to reject immediately
 HARD_BLOCKED_TERMS = {
@@ -35,6 +46,8 @@ ASPECT_RATIOS = {
     "21:9 (Ultrawide)": (1536, 640),
 }
 
+TEST_GUILD_ID = 951522682124525608
+
 
 class FreeFluxBot(discord.Client):
     def __init__(self):
@@ -42,10 +55,68 @@ class FreeFluxBot(discord.Client):
         self.tree = app_commands.CommandTree(self)
 
     async def setup_hook(self):
-        await self.tree.sync()
+        guild = discord.Object(id=TEST_GUILD_ID)
+        self.tree.copy_global_to(guild=guild)
+        synced = await self.tree.sync(guild=guild)
+        print(f"[Sync] Synced {len(synced)} commands to guild {TEST_GUILD_ID}: {[c.name for c in synced]}")
+
 
 
 bot = FreeFluxBot()
+
+
+def today_utc() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def next_utc_reset_timestamp() -> int:
+    now = datetime.now(timezone.utc)
+    next_midnight = (now + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    return int(next_midnight.timestamp())
+
+
+def has_dev_role(interaction: discord.Interaction) -> bool:
+    """Checks if the invoking server member holds any role in FLUX_DEV_ALLOWED_ROLES."""
+    if interaction.guild is None:
+        return False
+
+    # 1. Read role IDs directly from Discord's raw interaction payload
+    raw_member = (interaction.data or {}).get("member") or {}
+    raw_role_ids = {int(rid) for rid in raw_member.get("roles", [])}
+    if raw_role_ids:
+        return bool(raw_role_ids & FLUX_DEV_ALLOWED_ROLES)
+
+    # 2. Fallback to cached Member object if available
+    if isinstance(interaction.user, discord.Member):
+        return any(role.id in FLUX_DEV_ALLOWED_ROLES for role in interaction.user.roles)
+
+    return False
+
+
+def load_dev_usage() -> dict[str, str]:
+    if not USAGE_FILE.exists():
+        return {}
+    try:
+        return json.loads(USAGE_FILE.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def save_dev_usage(usage: dict[str, str]) -> None:
+    USAGE_FILE.write_text(json.dumps(usage, indent=2), encoding="utf-8")
+
+
+def has_used_flux_dev_today(user_id: int) -> bool:
+    return load_dev_usage().get(str(user_id)) == today_utc()
+
+
+def mark_flux_dev_used(user_id: int) -> None:
+    today = today_utc()
+    usage = {uid: day for uid, day in load_dev_usage().items() if day == today}
+    usage[str(user_id)] = today
+    save_dev_usage(usage)
 
 
 def check_hard_blocked(prompt: str) -> str | None:
@@ -96,6 +167,7 @@ async def rewrite_flagged_prompt(session: aiohttp.ClientSession, prompt: str) ->
 
 async def generate_cf_image(
     session: aiohttp.ClientSession,
+    model: str,
     prompt: str,
     width: int = 1024,
     height: int = 1024,
@@ -125,12 +197,13 @@ async def generate_cf_image(
             content_type=ref_content_type,
         )
 
+    image_url = f"{CF_BASE_URL}/{model}"
     print(
-        f"[Cloudflare] Request -> prompt={prompt!r} | size={width}x{height} "
+        f"[Cloudflare] Request -> model={model} | prompt={prompt!r} | size={width}x{height} "
         f"| guidance={guidance} | seed={seed} | ref_img={ref_image_bytes is not None}"
     )
 
-    async with session.post(CF_IMAGE_URL, data=form, headers=headers) as resp:
+    async with session.post(image_url, data=form, headers=headers) as resp:
         print(f"[Cloudflare] Response status: {resp.status}")
 
         if resp.status != 200:
@@ -151,6 +224,40 @@ async def generate_cf_image(
         return image_bytes
 
 
+@bot.tree.command(name="dev_status", description="Check if your daily FLUX.2 [dev] generation is available")
+async def dev_status(interaction: discord.Interaction):
+    print(f"\n[Discord] {interaction.user} ({interaction.user.id}) ran /dev_status")
+
+    if interaction.guild is None:
+        await interaction.response.send_message(
+            "`flux-2-dev` role access can only be checked inside a server.",
+            ephemeral=True,
+        )
+        return
+
+    if not has_dev_role(interaction):
+        await interaction.response.send_message(
+            "You don't have an eligible role for `flux-2-dev` access. "
+            "You can still use `/imagine` freely with `flux-2-klein-4b`!",
+            ephemeral=True,
+        )
+        return
+
+    reset_ts = next_utc_reset_timestamp()
+    if has_used_flux_dev_today(interaction.user.id):
+        await interaction.response.send_message(
+            f"**Status:** Used (`0/1` remaining today)\n"
+            f"**Resets:** <t:{reset_ts}:R> (<t:{reset_ts}:t>)",
+            ephemeral=True,
+        )
+    else:
+        await interaction.response.send_message(
+            f"**Status:** Available (`1/1` remaining today)\n"
+            f"Run `/imagine` with `use_dev: True` to spend it! (Daily window resets <t:{reset_ts}:R>)",
+            ephemeral=True,
+        )
+
+
 @bot.tree.command(name="imagine", description="Generate or edit an image with FLUX.2")
 @app_commands.describe(
     prompt="Describe the image you want to create or how to edit the reference image",
@@ -159,6 +266,7 @@ async def generate_cf_image(
     seed="Optional integer seed for reproducible outputs",
     reference_image="Optional image to edit or use as visual reference",
     auto_rewrite="Automatically rewrite prompt only if Cloudflare blocks it (default: True)",
+    use_dev="Use FLUX.2 [dev] (eligible roles only, 1x per UTC day)",
 )
 @app_commands.choices(
     aspect_ratio=[
@@ -174,12 +282,33 @@ async def imagine(
     seed: app_commands.Range[int, 0, 2147483647] | None = None,
     reference_image: discord.Attachment | None = None,
     auto_rewrite: bool = True,
+    use_dev: bool = False,
 ):
-    print(f"\n[Discord] {interaction.user} ran /imagine: {prompt!r}")
+    print(f"\n[Discord] {interaction.user} ({interaction.user.id}) ran /imagine (use_dev={use_dev}): {prompt!r}")
 
-    # 1. Fast local check
+    # 1. Validate role-based flux-2-dev access if requested
+    if use_dev:
+        if not has_dev_role(interaction):
+            imagine.reset_cooldown(interaction)
+            await interaction.response.send_message(
+                "You need an eligible role to use `flux-2-dev`. Run `/imagine` with `use_dev: False` instead!",
+                ephemeral=True,
+            )
+            return
+        if has_used_flux_dev_today(interaction.user.id):
+            imagine.reset_cooldown(interaction)
+            reset_ts = next_utc_reset_timestamp()
+            await interaction.response.send_message(
+                f"You've already used your **1 daily `flux-2-dev`** generation today (resets <t:{reset_ts}:R>). "
+                "Run `/imagine` without `use_dev` to use `flux-2-klein-4b`!",
+                ephemeral=True,
+            )
+            return
+
+    # 2. Fast local check
     blocked = check_hard_blocked(prompt)
     if blocked:
+        imagine.reset_cooldown(interaction)
         print(f"[Filter] Blocked local keyword: {blocked!r}")
         await interaction.response.send_message(
             f"Your prompt contains a restricted word (`{blocked}`). Please try something else!",
@@ -193,6 +322,7 @@ async def imagine(
     ref_content_type = "image/png"
     if reference_image is not None:
         if not (reference_image.content_type or "").startswith("image/"):
+            imagine.reset_cooldown(interaction)
             await interaction.response.send_message(
                 "Please attach a valid image file (PNG, JPG, or WEBP).", ephemeral=True
             )
@@ -203,15 +333,17 @@ async def imagine(
 
     ratio_label = aspect_ratio.value if aspect_ratio else "1:1 (Square)"
     width, height = ASPECT_RATIOS[ratio_label]
+    selected_model = CF_DEV_IMAGE_MODEL if use_dev else CF_DEFAULT_IMAGE_MODEL
 
     await interaction.response.defer(thinking=True)
 
     try:
         async with aiohttp.ClientSession() as session:
             try:
-                # 2. Send the user's exact, untouched prompt first
+                # 3. Send the user's exact, untouched prompt first
                 image_bytes = await generate_cf_image(
                     session,
+                    model=selected_model,
                     prompt=prompt,
                     width=width,
                     height=height,
@@ -224,11 +356,12 @@ async def imagine(
             except RuntimeError as e:
                 if not auto_rewrite or "safety filter" not in str(e).lower():
                     raise
-                # 3. Only rewrite if Cloudflare actually blocked it
+                # 4. Only rewrite if Cloudflare actually blocked it
                 print("[Fallback] Original prompt flagged—running surgical rewrite...")
                 fixed_prompt = await rewrite_flagged_prompt(session, prompt)
                 image_bytes = await generate_cf_image(
                     session,
+                    model=selected_model,
                     prompt=fixed_prompt,
                     width=width,
                     height=height,
@@ -239,8 +372,13 @@ async def imagine(
                     ref_content_type=ref_content_type,
                 )
 
+        # Record the daily dev allowance only after generation succeeds
+        if use_dev:
+            mark_flux_dev_used(interaction.user.id)
+
         # Build clean caption showing active settings
-        meta = [ratio_label.split()[0]]
+        model_short = selected_model.split("/")[-1]
+        meta = [model_short, ratio_label.split()[0]]
         if guidance is not None:
             meta.append(f"guidance: {guidance}")
         if seed is not None:
@@ -269,7 +407,7 @@ async def imagine_error(interaction: discord.Interaction, error: app_commands.Ap
 
 @bot.event
 async def on_ready():
-    print(f"Logged in as {bot.user} — /imagine is ready!")
+    print(f"Logged in as {bot.user} — /imagine and /dev_status are ready!")
 
 
 bot.run(DISCORD_TOKEN)
