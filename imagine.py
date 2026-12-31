@@ -33,7 +33,7 @@ FLUX_DEV_ALLOWED_ROLES: set[int] = {
 # Persists daily usage across bot restarts (resets at 00:00 UTC with Cloudflare Neurons)
 USAGE_FILE = Path("flux_dev_daily_usage.json")
 
-# Optional instant blocklist for NSFW/harmful terms you want to reject immediately
+# Instant blocklist for NSFW/harmful terms 
 HARD_BLOCKED_TERMS = {
     "nsfw", "nude", "naked", "gore", "blood"
 }
